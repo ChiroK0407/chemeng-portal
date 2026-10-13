@@ -6,6 +6,11 @@ import { requireMemberProfile } from '../middleware/member.middleware';
 
 const router = Router();
 
+// Admin reads — registered ahead of the public /:id routes so "admin"
+// can never be mistaken for a quiz id.
+router.get('/admin/all', requireAdminSession, quizController.listQuizzesAdmin);
+router.get('/admin/:id', requireAdminSession, quizController.getQuizAdmin);
+
 // Public — anyone can browse what's available.
 router.get('/', quizController.listQuizzes);
 router.get('/:id', quizController.getQuizDetail);
@@ -19,7 +24,9 @@ router.get('/:id/leaderboard', quizController.getLeaderboard);
 router.post('/:id/attempts', requireUserSession, requireMemberProfile, quizController.startAttempt);
 router.post('/attempts/:attemptId/answer', requireUserSession, requireMemberProfile, quizController.answerQuestion);
 
-// Admin — same shared-password gate as every other admin panel route.
+// Admin writes — same shared-password gate as every other admin panel route.
 router.post('/', requireAdminSession, quizController.createQuiz);
+router.put('/:id', requireAdminSession, quizController.updateQuiz);
+router.delete('/:id', requireAdminSession, quizController.deleteQuiz);
 
 export default router;

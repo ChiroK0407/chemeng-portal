@@ -21,6 +21,11 @@ export interface QuizOption {
 }
 
 export interface QuizQuestionDraft {
+  // Only present on questions loaded from the server for editing. It's
+  // sent back on save so the backend can update that question in place
+  // (keeping its attempt history attached) rather than treating it as
+  // brand new. Freshly added or JSON-imported questions have no id.
+  id?: string;
   question_text: string;
   time_limit_seconds: number;
   points: number;
@@ -32,8 +37,37 @@ export interface QuizDraft {
   slug: string;
   description?: string;
   negative_marking: boolean;
+  calculator_enabled: boolean;
   status: 'draft' | 'published';
   questions: QuizQuestionDraft[];
+}
+
+// ── Admin panel: the list of cards, and one quiz loaded for editing ─
+export interface QuizAdminListItem {
+  id: string;
+  title: string;
+  slug: string;
+  description: string | null;
+  negative_marking: boolean;
+  calculator_enabled: boolean;
+  status: 'draft' | 'published';
+  created_at: string;
+  question_count: number;
+  attempt_count: number;
+}
+
+export interface QuizAdminDetail {
+  id: string;
+  title: string;
+  slug: string;
+  description: string | null;
+  negative_marking: boolean;
+  calculator_enabled: boolean;
+  status: 'draft' | 'published';
+  // Drives which edits are allowed: with attempts > 0 the server refuses
+  // to add/remove/reorder questions (editing them in place is still fine).
+  attempt_count: number;
+  questions: QuizQuestionDraft[]; // each carries its id
 }
 
 // ── Quiz detail — feeds the intermediate page shown after clicking a
@@ -44,6 +78,7 @@ export interface QuizDetail {
   slug: string;
   description: string | null;
   negative_marking: boolean;
+  calculator_enabled: boolean;
   question_count: number;
   total_points: number;
   points_per_question: number | null;        // null when questions aren't uniform

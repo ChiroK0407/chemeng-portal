@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { House, ListChecks } from 'lucide-react';
+import { House, ListChecks, Calculator } from 'lucide-react';
 import { quizService } from '../../services/quiz.service';
+import GateCalculator from '../../components/quiz/GateCalculator';
 import type { AttemptQuestion, AttemptReviewQuestion, LeaderboardEntry } from '../../types/quiz.types';
 
 function formatTime(seconds: number): string {
@@ -18,6 +19,12 @@ type QuestionStatus = 'upcoming' | 'answered' | 'skipped';
 export default function QuizAttemptPage() {
   const { quizId } = useParams();
   const [quizTitle, setQuizTitle] = useState<string>('');
+  const [calculatorEnabled, setCalculatorEnabled] = useState(false);
+  // Conditionally mounting GateCalculator (rather than hiding it with
+  // CSS) is what makes "resets every time it's reopened" happen for
+  // free — a fresh mount means fresh internal state, no manual reset
+  // logic needed here.
+  const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
   const [attemptId, setAttemptId] = useState<string | null>(null);
   const [question, setQuestion] = useState<AttemptQuestion | null>(null);
   const [deadline, setDeadline] = useState<number>(0);
@@ -42,7 +49,13 @@ export default function QuizAttemptPage() {
     // Members only — this route is wrapped in RequireAuth
     // (src/routes/index.tsx), so we can always rely on the session
     // cookie being present by the time this page renders.
-    quizService.detail(quizId).then((d) => setQuizTitle(d.title)).catch(() => {});
+    quizService
+      .detail(quizId)
+      .then((d) => {
+        setQuizTitle(d.title);
+        setCalculatorEnabled(d.calculator_enabled);
+      })
+      .catch(() => {});
     quizService
       .startAttempt(quizId)
       .then((res) => {
@@ -290,6 +303,18 @@ export default function QuizAttemptPage() {
 
   return (
     <main className="min-h-screen bg-white dark:bg-surface-950 pt-24 pb-16 px-4 sm:px-6 lg:px-8">
+      {calculatorEnabled && !isCalculatorOpen && (
+        <button
+          type="button"
+          onClick={() => setIsCalculatorOpen(true)}
+          aria-label="Open calculator"
+          className="fixed top-24 right-4 z-40 flex items-center gap-2 px-4 py-2.5 bg-[#1a63ef] text-white text-sm font-bold rounded-xl shadow-lg hover:bg-blue-600 transition-colors"
+        >
+          <Calculator className="w-4 h-4" /> Calculator
+        </button>
+      )}
+      {isCalculatorOpen && <GateCalculator onClose={() => setIsCalculatorOpen(false)} />}
+
       <div className="max-w-4xl mx-auto">
         <h1 className="text-xl font-semibold text-surface-900 dark:text-white mb-4">{quizTitle}</h1>
 
