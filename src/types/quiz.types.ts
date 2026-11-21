@@ -16,8 +16,12 @@ export type QuizImportFile = QuizImportQuestion[];
 
 // ── What the admin form / API actually works with ────────────────
 export interface QuizOption {
+  // May be empty when the option is a diagram only — but never both empty
+  // (see getQuestionProblem in utils/quizDraft.ts).
   option_text: string;
   is_correct: boolean;
+  // Id of an uploaded diagram (GET /api/quiz-images/:id), or null/absent.
+  image_id?: string | null;
 }
 
 export interface QuizQuestionDraft {
@@ -26,7 +30,10 @@ export interface QuizQuestionDraft {
   // (keeping its attempt history attached) rather than treating it as
   // brand new. Freshly added or JSON-imported questions have no id.
   id?: string;
+  // May be empty when the question is a diagram only.
   question_text: string;
+  // Diagram shown with the question text, or null/absent.
+  image_id?: string | null;
   time_limit_seconds: number;
   points: number;
   options: QuizOption[]; // length 4, enforced in the UI
@@ -89,9 +96,11 @@ export interface QuizDetail {
 export interface AttemptQuestion {
   question_id: string;
   question_text: string;
+  image_id: string | null; // diagram shown with the question, if any
   time_limit_seconds: number;
   points: number;
-  options: { id: string; option_text: string }[]; // no is_correct — never sent to client
+  // option_text may be '' when the option is a diagram only.
+  options: { id: string; option_text: string; image_id: string | null }[]; // no is_correct — never sent to client
   index: number;   // 0-based position in quiz
   total: number;   // total question count
 }
@@ -105,8 +114,13 @@ export interface StartAttemptResponse {
 export interface AttemptReviewQuestion {
   question_id: string;
   question_text: string;
+  question_image_id: string | null;
+  // null = skipped / timed out. NOTE: '' (empty string) is NOT null — it
+  // means "answered with an option that is a diagram only".
   selected_option_text: string | null;
+  selected_option_image_id: string | null;
   correct_option_text: string;
+  correct_option_image_id: string | null;
   is_correct: boolean;
 }
 

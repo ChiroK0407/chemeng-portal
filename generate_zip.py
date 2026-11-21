@@ -67,6 +67,7 @@ IGNORE_DIRS = {
     'venv',
     'ZIP',
     '.venv',
+    'json_files',
 }
 IGNORE_FILES = {
     'package-lock.json',

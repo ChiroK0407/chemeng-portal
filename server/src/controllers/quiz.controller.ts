@@ -1,5 +1,16 @@
 import { Request, Response, NextFunction } from 'express';
+import type { PoolClient } from 'pg';
 import { pool, withTransaction } from '../lib/db';
+import { UUID_RE, pruneOrphanImages } from '../lib/quizImages';
+
+// Extra time the server allows on questions that contain diagrams, on top
+// of the usual 3 s network grace. The client holds the countdown until
+// the diagrams have loaded (waiting at most IMAGE_LOAD_MAX_WAIT_MS in
+// src/utils/quizTiming.ts, currently 8 s) and only then starts the clock
+// — but the server stamps current_question_started_at when it SENDS the
+// question, so its cutoff has to leave room for that wait. Keep this
+// larger than the client's maximum wait.
+const IMAGE_LOAD_GRACE_SECONDS = 10;
 
 // Thrown from inside a transaction callback to abort + roll back with a
 // specific HTTP status. error.middleware.ts already honors err.status,
@@ -10,30 +21,65 @@ class HttpError extends Error {
   }
 }
 
+const hasText = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0;
+
+// A diagram reference is either absent (null/undefined) or a UUID.
+const isValidImageRef = (v: unknown): boolean =>
+  v === undefined || v === null || (typeof v === 'string' && UUID_RE.test(v));
+
 // Shared by createQuiz and updateQuiz so the two can't drift apart.
 // Returns an error message, or null if the questions are valid.
+//
+// Questions and options may now be text, a diagram, or both — but never
+// neither. Messages use the question's position, not its text, because a
+// diagram-only question has no text to quote.
 function validateQuestions(questions: any): string | null {
   if (!Array.isArray(questions) || questions.length === 0) {
     return 'At least one question is required.';
   }
-  for (const q of questions) {
-    if (!q.question_text?.trim()) {
-      return 'Every question needs text.';
-    }
+  for (const [i, q] of questions.entries()) {
+    const label = `Question ${i + 1}`;
+    if (!isValidImageRef(q.image_id)) return `${label} has an invalid diagram reference.`;
+    if (!hasText(q.question_text) && !q.image_id) return `${label} needs text or a diagram.`;
     if (!Number.isInteger(q.time_limit_seconds) || q.time_limit_seconds <= 0) {
-      return `Question "${q.question_text}" needs a positive whole-number time limit.`;
+      return `${label} needs a positive whole-number time limit.`;
     }
     if (q.points !== undefined && (!Number.isInteger(q.points) || q.points <= 0)) {
-      return `Question "${q.question_text}" needs positive whole-number points.`;
+      return `${label} needs positive whole-number points.`;
     }
     if (!Array.isArray(q.options) || q.options.length !== 4) {
-      return `Question "${q.question_text}" must have exactly 4 options.`;
+      return `${label} must have exactly 4 options.`;
+    }
+    for (const [j, o] of q.options.entries()) {
+      if (!isValidImageRef(o.image_id)) return `${label}, option ${j + 1} has an invalid diagram reference.`;
+      if (!hasText(o.option_text) && !o.image_id) return `${label}, option ${j + 1} needs text or a diagram.`;
     }
     if (q.options.filter((o: any) => o.is_correct).length !== 1) {
-      return `Question "${q.question_text}" must have exactly 1 correct option.`;
+      return `${label} must have exactly 1 correct option.`;
     }
   }
   return null;
+}
+
+// Every diagram a quiz references must actually exist. The foreign key
+// would catch a missing one too, but only as an opaque constraint error
+// — and the realistic cause is friendly: an image uploaded, then left
+// unsaved in the editor for over an hour until cleanup removed it.
+async function assertImagesExist(client: PoolClient, questions: any[]): Promise<void> {
+  const ids = [
+    ...new Set(
+      questions.flatMap((q) => [q.image_id, ...q.options.map((o: any) => o.image_id)]).filter(Boolean)
+    ),
+  ] as string[];
+  if (ids.length === 0) return;
+  const found = await client.query(`SELECT id FROM quiz_images WHERE id = ANY($1::uuid[])`, [ids]);
+  if (found.rows.length !== ids.length) {
+    throw new HttpError(
+      400,
+      'One or more diagrams are no longer on the server. Please re-attach them and save again.',
+      'QUIZ_IMAGE_MISSING'
+    );
+  }
 }
 
 // ── Admin: create quiz with questions ───────────────────────────
@@ -55,6 +101,7 @@ export async function createQuiz(req: Request, res: Response, next: NextFunction
     }
 
     const quiz = await withTransaction(async (client) => {
+      await assertImagesExist(client, questions);
       const quizResult = await client.query(
         `INSERT INTO quizzes (title, slug, description, negative_marking, calculator_enabled, status)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
@@ -64,16 +111,16 @@ export async function createQuiz(req: Request, res: Response, next: NextFunction
 
       for (const [i, q] of questions.entries()) {
         const qResult = await client.query(
-          `INSERT INTO quiz_questions (quiz_id, question_text, time_limit_seconds, points, order_index)
-           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-          [created.id, q.question_text, q.time_limit_seconds, q.points ?? 1, i]
+          `INSERT INTO quiz_questions (quiz_id, question_text, time_limit_seconds, points, order_index, image_id)
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+          [created.id, q.question_text ?? '', q.time_limit_seconds, q.points ?? 1, i, q.image_id ?? null]
         );
         const questionId = qResult.rows[0].id;
         for (const [j, opt] of q.options.entries()) {
           await client.query(
-            `INSERT INTO quiz_options (question_id, option_text, is_correct, order_index)
-             VALUES ($1, $2, $3, $4)`,
-            [questionId, opt.option_text, !!opt.is_correct, j]
+            `INSERT INTO quiz_options (question_id, option_text, is_correct, order_index, image_id)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [questionId, opt.option_text ?? '', !!opt.is_correct, j, opt.image_id ?? null]
           );
         }
       }
@@ -118,12 +165,12 @@ export async function getQuizAdmin(req: Request, res: Response, next: NextFuncti
 
     const [questionsResult, optionsResult, attemptsResult] = await Promise.all([
       pool.query(
-        `SELECT id, question_text, time_limit_seconds, points
+        `SELECT id, question_text, time_limit_seconds, points, image_id
          FROM quiz_questions WHERE quiz_id = $1 ORDER BY order_index`,
         [quizId]
       ),
       pool.query(
-        `SELECT o.question_id, o.option_text, o.is_correct
+        `SELECT o.question_id, o.option_text, o.is_correct, o.image_id
          FROM quiz_options o JOIN quiz_questions q ON q.id = o.question_id
          WHERE q.quiz_id = $1 ORDER BY o.order_index`,
         [quizId]
@@ -131,10 +178,10 @@ export async function getQuizAdmin(req: Request, res: Response, next: NextFuncti
       pool.query(`SELECT COUNT(*)::int AS n FROM quiz_attempts WHERE quiz_id = $1`, [quizId]),
     ]);
 
-    const optionsByQuestion = new Map<string, { option_text: string; is_correct: boolean }[]>();
+    const optionsByQuestion = new Map<string, { option_text: string; is_correct: boolean; image_id: string | null }[]>();
     for (const o of optionsResult.rows) {
       const list = optionsByQuestion.get(o.question_id) ?? [];
-      list.push({ option_text: o.option_text, is_correct: o.is_correct });
+      list.push({ option_text: o.option_text, is_correct: o.is_correct, image_id: o.image_id });
       optionsByQuestion.set(o.question_id, list);
     }
 
@@ -184,6 +231,8 @@ export async function updateQuiz(req: Request, res: Response, next: NextFunction
       // below and the questions actually being changed.
       const locked = await client.query(`SELECT id FROM quizzes WHERE id = $1 FOR UPDATE`, [quizId]);
       if (locked.rows.length === 0) throw new HttpError(404, 'Quiz not found.');
+
+      await assertImagesExist(client, questions);
 
       const existingResult = await client.query(
         `SELECT id FROM quiz_questions WHERE quiz_id = $1 ORDER BY order_index`,
@@ -241,28 +290,28 @@ export async function updateQuiz(req: Request, res: Response, next: NextFunction
         if (existingId) {
           await client.query(
             `UPDATE quiz_questions
-             SET question_text = $1, time_limit_seconds = $2, points = $3, order_index = $4
-             WHERE id = $5 AND quiz_id = $6`,
-            [q.question_text, q.time_limit_seconds, q.points ?? 1, i, existingId, quizId]
+             SET question_text = $1, time_limit_seconds = $2, points = $3, order_index = $4, image_id = $5
+             WHERE id = $6 AND quiz_id = $7`,
+            [q.question_text ?? '', q.time_limit_seconds, q.points ?? 1, i, q.image_id ?? null, existingId, quizId]
           );
           for (const [j, opt] of q.options.entries()) {
             await client.query(
-              `UPDATE quiz_options SET option_text = $1, is_correct = $2
-               WHERE question_id = $3 AND order_index = $4`,
-              [opt.option_text, !!opt.is_correct, existingId, j]
+              `UPDATE quiz_options SET option_text = $1, is_correct = $2, image_id = $3
+               WHERE question_id = $4 AND order_index = $5`,
+              [opt.option_text ?? '', !!opt.is_correct, opt.image_id ?? null, existingId, j]
             );
           }
         } else {
           const qResult = await client.query(
-            `INSERT INTO quiz_questions (quiz_id, question_text, time_limit_seconds, points, order_index)
-             VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-            [quizId, q.question_text, q.time_limit_seconds, q.points ?? 1, i]
+            `INSERT INTO quiz_questions (quiz_id, question_text, time_limit_seconds, points, order_index, image_id)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+            [quizId, q.question_text ?? '', q.time_limit_seconds, q.points ?? 1, i, q.image_id ?? null]
           );
           for (const [j, opt] of q.options.entries()) {
             await client.query(
-              `INSERT INTO quiz_options (question_id, option_text, is_correct, order_index)
-               VALUES ($1, $2, $3, $4)`,
-              [qResult.rows[0].id, opt.option_text, !!opt.is_correct, j]
+              `INSERT INTO quiz_options (question_id, option_text, is_correct, order_index, image_id)
+               VALUES ($1, $2, $3, $4, $5)`,
+              [qResult.rows[0].id, opt.option_text ?? '', !!opt.is_correct, j, opt.image_id ?? null]
             );
           }
         }
@@ -272,6 +321,10 @@ export async function updateQuiz(req: Request, res: Response, next: NextFunction
     });
 
     res.json(updated);
+    // Diagrams that were replaced or removed are now unreferenced. Sweep
+    // them up AFTER responding so a housekeeping hiccup can never fail a
+    // save that already succeeded.
+    pruneOrphanImages().catch((e) => console.error('[quiz-images] cleanup failed:', e));
   } catch (err) {
     next(err);
   }
@@ -286,6 +339,10 @@ export async function deleteQuiz(req: Request, res: Response, next: NextFunction
     const result = await pool.query(`DELETE FROM quizzes WHERE id = $1 RETURNING id`, [req.params.id]);
     if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Quiz not found' });
     res.json({ success: true });
+    // Its questions (and their diagram references) just cascaded away, so
+    // any diagrams only this quiz used are now unreferenced. Without this
+    // sweep, deleting a quiz would never give its storage back.
+    pruneOrphanImages().catch((e) => console.error('[quiz-images] cleanup failed:', e));
   } catch (err) {
     next(err);
   }
@@ -356,13 +413,15 @@ async function fetchAttemptQuestion(quizId: string, index: number) {
   if (index >= total) return { question: null, total };
 
   const qResult = await pool.query(
-    `SELECT id, question_text, time_limit_seconds, points FROM quiz_questions
+    `SELECT id, question_text, time_limit_seconds, points, image_id FROM quiz_questions
      WHERE quiz_id = $1 ORDER BY order_index OFFSET $2 LIMIT 1`,
     [quizId, index]
   );
   const question = qResult.rows[0];
+  // is_correct is deliberately NOT selected — a quiz taker must never
+  // receive the answer key.
   const optResult = await pool.query(
-    `SELECT id, option_text FROM quiz_options WHERE question_id = $1 ORDER BY order_index`,
+    `SELECT id, option_text, image_id FROM quiz_options WHERE question_id = $1 ORDER BY order_index`,
     [question.id]
   );
 
@@ -370,6 +429,7 @@ async function fetchAttemptQuestion(quizId: string, index: number) {
     question: {
       question_id: question.id,
       question_text: question.question_text,
+      image_id: question.image_id,
       time_limit_seconds: question.time_limit_seconds,
       points: question.points,
       options: optResult.rows,
@@ -430,8 +490,16 @@ export async function answerQuestion(req: Request, res: Response, next: NextFunc
     if (!attempt) return res.status(404).json({ success: false, message: 'Attempt not found' });
     if (attempt.status !== 'in_progress') return res.status(409).json({ success: false, message: 'Attempt already completed' });
 
+    // has_images: does this question show any diagram — on the question
+    // itself or on any of its options? It decides how much extra time the
+    // server allows below.
     const qResult = await pool.query(
-      `SELECT * FROM quiz_questions WHERE quiz_id = $1 ORDER BY order_index OFFSET $2 LIMIT 1`,
+      `SELECT qq.*,
+              (qq.image_id IS NOT NULL
+               OR EXISTS (SELECT 1 FROM quiz_options o
+                          WHERE o.question_id = qq.id AND o.image_id IS NOT NULL)) AS has_images
+       FROM quiz_questions qq
+       WHERE qq.quiz_id = $1 ORDER BY qq.order_index OFFSET $2 LIMIT 1`,
       [attempt.quiz_id, attempt.current_question_index]
     );
     const currentQuestion = qResult.rows[0];
@@ -441,7 +509,12 @@ export async function answerQuestion(req: Request, res: Response, next: NextFunc
 
     // Server re-checks the clock — the client's countdown is UX only.
     const elapsed = (Date.now() - new Date(attempt.current_question_started_at).getTime()) / 1000;
-    const withinTime = elapsed <= currentQuestion.time_limit_seconds + 3; // small grace for network latency
+    // 3 s grace for network latency, plus — for questions with diagrams —
+    // room for the client to finish loading them before its countdown
+    // begins (the clock here started when the question was SENT).
+    const allowedSeconds =
+      currentQuestion.time_limit_seconds + 3 + (currentQuestion.has_images ? IMAGE_LOAD_GRACE_SECONDS : 0);
+    const withinTime = elapsed <= allowedSeconds;
 
     let isCorrect = false;
     if (withinTime && selected_option_id) {
@@ -483,8 +556,11 @@ export async function answerQuestion(req: Request, res: Response, next: NextFunc
       );
       const reviewResult = await pool.query(
         `SELECT qq.id AS question_id, qq.question_text,
+                qq.image_id AS question_image_id,
                 selected_option.option_text AS selected_option_text,
+                selected_option.image_id AS selected_option_image_id,
                 correct_option.option_text AS correct_option_text,
+                correct_option.image_id AS correct_option_image_id,
                 COALESCE(qa.is_correct, false) AS is_correct
          FROM quiz_questions qq
          LEFT JOIN quiz_answers qa

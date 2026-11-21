@@ -5,7 +5,11 @@ import { Input } from '../../../components/ui/Input';
 import { Textarea } from '../../../components/ui/Textarea';
 import { Button } from '../../../components/ui/Button';
 import { Spinner } from '../../../components/ui/Spinner';
+import ImageSlot from '../../../components/quiz/ImageSlot';
 import { Plus, Trash2, Pencil, X, Calculator, Info } from 'lucide-react';
+import { getQuestionProblem, clampSelection, selectionAfterRemoval } from '../../../utils/quizDraft';
+import { toDiagramBlob } from '../../../utils/toDiagramBlob';
+import { pastedImageFile } from '../../../utils/imagePaste';
 import type { QuizDraft, QuizImportQuestion, QuizQuestionDraft } from '../../../types/quiz.types';
 
 function importJsonToDraftQuestions(raw: QuizImportQuestion[]): QuizQuestionDraft[] {
@@ -52,8 +56,22 @@ export default function QuizzesPanel() {
   const [calculatorEnabled, setCalculatorEnabled] = useState(false);
   const [isPublished, setIsPublished] = useState(true);
   const [questions, setQuestions] = useState<QuizQuestionDraft[]>([]);
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Which diagram slot is mid-upload ('question' or 'option-<n>'), and the
+  // last upload error with the slot it belongs to.
+  const [imageBusy, setImageBusy] = useState<string | null>(null);
+  const [imageError, setImageError] = useState<{ key: string; message: string } | null>(null);
+
+  // What the editor pane shows. Derived (and clamped) on every render
+  // rather than stored, so it can't go stale: with nothing clicked yet it
+  // falls back to the first question, and it can never point past the end
+  // of the list after a removal.
+  const activeIndex = clampSelection(selectedIndex, questions.length);
+  const activeQuestion = activeIndex === null ? null : questions[activeIndex];
+  const readyCount = questions.filter((q) => getQuestionProblem(q) === null).length;
 
   // Once anyone has attempted a quiz, the server refuses to add, remove,
   // or reorder its questions (attempts track position by index and their
@@ -84,11 +102,17 @@ export default function QuizzesPanel() {
     setCalculatorEnabled(false);
     setIsPublished(true);
     setQuestions([]);
+    setSelectedIndex(null);
     setError(null);
+    setUploadError(null);
+    setImageError(null);
+    setImageBusy(null);
   }
 
   async function startEdit(id: string) {
     setError(null);
+    setUploadError(null);
+    setImageError(null);
     setLoadingEditId(id);
     try {
       const quiz = await quizService.adminDetail(id);
@@ -99,6 +123,7 @@ export default function QuizzesPanel() {
       setCalculatorEnabled(quiz.calculator_enabled);
       setIsPublished(quiz.status === 'published');
       setQuestions(quiz.questions);
+      setSelectedIndex(null); // null → the editor opens on question 1
       setAttemptCount(quiz.attempt_count);
       setEditingId(id);
       setShowForm(true);
@@ -109,31 +134,37 @@ export default function QuizzesPanel() {
     }
   }
 
-  // Upload PRE-FILLS the form below — it does not replace manual entry.
-  // Every field stays editable afterward, and more questions can be
-  // added by hand or by uploading again (appends rather than overwrites).
+  // Upload fills the palette — every question in the file appears as a
+  // circle at once. It doesn't replace manual entry: every field stays
+  // editable afterward, and more questions can be added by hand or by
+  // uploading again (appends rather than overwrites). Selection is left
+  // alone, so the editor shows question 1 on a first upload and doesn't
+  // yank you away from what you were editing on later ones.
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError(null);
+    setUploadError(null);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as QuizImportQuestion[];
       if (!Array.isArray(parsed)) throw new Error('JSON must be an array of questions');
+      if (parsed.length === 0) throw new Error('That file contains no questions');
       const imported = importJsonToDraftQuestions(parsed);
       setQuestions((prev) => [...prev, ...imported]);
     } catch (err: any) {
-      setError(err.message ?? 'Failed to parse file');
+      setUploadError(err.message ?? 'Failed to parse file');
     }
     e.target.value = ''; // allow re-uploading the same filename
   }
 
   function addBlankQuestion() {
     setQuestions((prev) => [...prev, emptyQuestion()]);
+    setSelectedIndex(questions.length); // jump to the question just added
   }
 
   function removeQuestion(index: number) {
     setQuestions((prev) => prev.filter((_, i) => i !== index));
+    setSelectedIndex(selectionAfterRemoval(index, questions.length - 1));
   }
 
   function updateQuestion(index: number, patch: Partial<QuizQuestionDraft>) {
@@ -158,16 +189,61 @@ export default function QuizzesPanel() {
     );
   }
 
+  function setOptionImage(qIndex: number, oIndex: number, imageId: string | null) {
+    setQuestions((prev) =>
+      prev.map((q, i) =>
+        i === qIndex
+          ? { ...q, options: q.options.map((o, j) => (j === oIndex ? { ...o, image_id: imageId } : o)) }
+          : q
+      )
+    );
+  }
+
+  // The single path for every way a diagram can arrive — the file picker
+  // and pasting a screenshot both end up here. The image is shrunk in the
+  // browser, uploaded immediately (so it has an id to save), and attached
+  // to the question or option it was meant for.
+  //
+  // `qIndex` is captured when the upload STARTS, which is safe because
+  // nothing that shifts question positions (Remove) or saves the quiz can
+  // run until the upload finishes — both are disabled while imageBusy.
+  async function attachImage(qIndex: number, target: 'question' | number, file: File) {
+    const key = target === 'question' ? 'question' : `option-${target}`;
+    setImageError(null);
+    setImageBusy(key);
+    try {
+      const blob = await toDiagramBlob(file);
+      const id = await quizService.uploadImage(blob);
+      if (target === 'question') updateQuestion(qIndex, { image_id: id });
+      else setOptionImage(qIndex, target, id);
+    } catch (err: any) {
+      setImageError({ key, message: err?.response?.data?.message ?? err?.message ?? 'Upload failed.' });
+    } finally {
+      setImageBusy(null);
+    }
+  }
+
+  // Only swallows the paste when the clipboard actually holds an image, so
+  // pasting normal text into the same box still works as usual.
+  function handleImagePaste(e: React.ClipboardEvent, qIndex: number, target: 'question' | number) {
+    const file = pastedImageFile(e);
+    if (!file) return;
+    e.preventDefault();
+    attachImage(qIndex, target, file);
+  }
+
   async function handleSubmit() {
     setError(null);
     setSaving(true);
     try {
-      for (const q of questions) {
-        if (q.options.filter((o) => o.is_correct).length !== 1) {
-          throw new Error(`Each question needs exactly one correct option ("${q.question_text}")`);
-        }
-        if (q.options.some((o) => !o.option_text.trim())) {
-          throw new Error(`Every option needs text ("${q.question_text}")`);
+      // Only one question is on screen at a time, so an error about
+      // "question 7" has to take you to question 7 — jump the editor to
+      // the first problem rather than just describing it.
+      for (let i = 0; i < questions.length; i++) {
+        const problem = getQuestionProblem(questions[i]);
+        if (problem) {
+          setSelectedIndex(i);
+          throw new Error(`Question ${i + 1} ${problem}.`);
         }
       }
       const draft: QuizDraft = {
@@ -273,11 +349,11 @@ export default function QuizzesPanel() {
           {!structureLocked && (
             <div className="border-2 border-dashed border-surface-300 dark:border-surface-700 rounded-xl p-4 max-w-xl">
               <label className="block text-sm text-surface-600 dark:text-surface-400 mb-2">
-                Upload questions JSON to pre-fill the form below (ask any AI agent to generate an array
+                Upload questions JSON — every question appears in the palette below (ask any AI agent to generate an array
                 matching the <code className="px-1 rounded bg-surface-100 dark:bg-surface-800">QuizImportQuestion[]</code> type
                 from <code className="px-1 rounded bg-surface-100 dark:bg-surface-800">src/types/quiz.types.ts</code> —
                 exactly 4 options + <code className="px-1 rounded bg-surface-100 dark:bg-surface-800">correct_index</code> per question).
-                Fields stay editable after upload, and you can still add questions by hand.
+                Click any question to edit it, and you can still add more by hand.
               </label>
               <input
                 type="file"
@@ -285,85 +361,206 @@ export default function QuizzesPanel() {
                 onChange={handleFileUpload}
                 className="text-sm text-surface-700 dark:text-surface-300"
               />
+              {uploadError && (
+                <p role="alert" className="mt-2 text-sm text-red-600 dark:text-red-400">{uploadError}</p>
+              )}
             </div>
           )}
 
-          {error && <p className="text-sm text-red-600 dark:text-red-400">{error}</p>}
-
-          <div className="space-y-4">
-            {questions.map((q, qi) => (
-              <div key={q.id ?? `new-${qi}`} className="relative border border-surface-200 dark:border-surface-800 rounded-xl p-4 bg-white dark:bg-surface-900">
-                {!structureLocked && (
-                  <button
-                    type="button"
-                    onClick={() => removeQuestion(qi)}
-                    aria-label="Remove question"
-                    className="absolute top-3 right-3 text-surface-400 hover:text-red-600 transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+          <div className="grid md:grid-cols-3 gap-6 items-start">
+            {/* ── Left: question palette ─────────────────────────────
+                Same circles as the palette on QuizAttemptPage (size, ring,
+                green/grey colors, legend) so the admin sees what takers see.
+                Here the colors mean "ready to save" vs "incomplete". */}
+            <div className="border border-surface-200 dark:border-surface-800 rounded-xl bg-white dark:bg-surface-900 p-5">
+              <div className="flex items-baseline justify-between mb-4">
+                <h4 className="text-sm font-medium text-surface-900 dark:text-white">Questions</h4>
+                {questions.length > 0 && (
+                  <span className="text-xs text-surface-400">
+                    {readyCount} of {questions.length} ready
+                  </span>
                 )}
+              </div>
 
-                <div className={`space-y-3 ${structureLocked ? '' : 'pr-8'}`}>
+              {questions.length === 0 ? (
+                <p className="text-xs text-surface-400 italic mb-5">No questions yet.</p>
+              ) : (
+                <>
+                  <div className="grid grid-cols-5 gap-2 mb-5">
+                    {questions.map((q, i) => {
+                      const isCurrent = i === activeIndex;
+                      const colorClass =
+                        getQuestionProblem(q) === null
+                          ? 'bg-green-500 text-white'
+                          : 'bg-surface-200 dark:bg-surface-700 text-surface-600 dark:text-surface-300';
+                      return (
+                        <button
+                          key={q.id ?? `new-${i}`}
+                          type="button"
+                          aria-label={`Edit question ${i + 1}`}
+                          aria-current={isCurrent ? 'true' : undefined}
+                          onClick={() => setSelectedIndex(i)}
+                          className={`w-9 h-9 rounded-full flex items-center justify-center text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-surface-900 ${colorClass} ${
+                            isCurrent ? 'ring-2 ring-primary-500 ring-offset-2 ring-offset-white dark:ring-offset-surface-900' : ''
+                          }`}
+                        >
+                          {i + 1}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="space-y-1.5 text-xs text-surface-500 mb-5">
+                    <div className="flex items-center gap-2">
+                      <span className="w-3 h-3 rounded-full bg-green-500 inline-block" /> Ready
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-3 h-3 rounded-full bg-surface-200 dark:bg-surface-700 inline-block" /> Incomplete
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {!structureLocked && (
+                <Button type="button" variant="outline" size="sm" className="w-full" leftIcon={<Plus className="w-4 h-4" />} onClick={addBlankQuestion}>
+                  Add question
+                </Button>
+              )}
+            </div>
+
+            {/* ── Right: the question being edited ────────────────── */}
+            <div className="md:col-span-2 border border-surface-200 dark:border-surface-800 rounded-xl bg-white dark:bg-surface-900 p-5">
+              {activeQuestion === null || activeIndex === null ? (
+                <div className="py-12 text-center text-sm text-surface-400">
+                  <p>No question selected.</p>
+                  <p className="mt-1 text-xs">
+                    Use “Add question” on the left{!structureLocked ? ', or upload a JSON file above' : ''}.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between text-sm text-surface-500">
+                    <span>
+                      Question {activeIndex + 1} of {questions.length}
+                    </span>
+                    {!structureLocked && (
+                      <button
+                        type="button"
+                        onClick={() => removeQuestion(activeIndex)}
+                        disabled={imageBusy !== null}
+                        aria-label={`Remove question ${activeIndex + 1}`}
+                        className="flex items-center gap-1 text-xs text-surface-400 hover:text-red-600 transition-colors disabled:opacity-40 disabled:hover:text-surface-400"
+                      >
+                        <Trash2 className="w-4 h-4" /> Remove
+                      </button>
+                    )}
+                  </div>
+
                   <Input
-                    label={`Question ${qi + 1}`}
-                    value={q.question_text}
-                    onChange={(e) => updateQuestion(qi, { question_text: e.target.value })}
-                    placeholder="Question text"
+                    label="Question text"
+                    value={activeQuestion.question_text}
+                    onChange={(e) => updateQuestion(activeIndex, { question_text: e.target.value })}
+                    onPaste={(e) => handleImagePaste(e, activeIndex, 'question')}
+                    placeholder="Question text (optional if there's a diagram)"
+                  />
+                  <ImageSlot
+                    imageId={activeQuestion.image_id}
+                    label="question diagram"
+                    busy={imageBusy === 'question'}
+                    error={imageError?.key === 'question' ? imageError.message : null}
+                    onPick={(file) => attachImage(activeIndex, 'question', file)}
+                    onRemove={() => updateQuestion(activeIndex, { image_id: null })}
                   />
                   <div className="flex gap-4">
                     <Input
                       label="Time (sec)"
                       type="number"
                       min={1}
-                      value={q.time_limit_seconds}
-                      onChange={(e) => updateQuestion(qi, { time_limit_seconds: Number(e.target.value) })}
+                      value={activeQuestion.time_limit_seconds}
+                      onChange={(e) => updateQuestion(activeIndex, { time_limit_seconds: Number(e.target.value) })}
                       className="w-28"
                     />
                     <Input
-                      label="Points"
+                      label="Marks"
                       type="number"
                       min={1}
-                      value={q.points}
-                      onChange={(e) => updateQuestion(qi, { points: Number(e.target.value) })}
+                      value={activeQuestion.points}
+                      onChange={(e) => updateQuestion(activeIndex, { points: Number(e.target.value) })}
                       className="w-28"
                     />
                   </div>
-                  <div className="space-y-2">
-                    {q.options.map((o, oi) => (
-                      <label key={oi} className="flex items-center gap-2">
-                        <input
-                          type="radio"
-                          name={`correct-${q.id ?? `new-${qi}`}`}
-                          checked={o.is_correct}
-                          onChange={() => setCorrect(qi, oi)}
-                          className="h-4 w-4 border-surface-300 dark:border-surface-700"
-                        />
-                        <Input
-                          value={o.option_text}
-                          onChange={(e) => updateOption(qi, oi, e.target.value)}
-                          placeholder={`Option ${oi + 1}`}
-                          className="flex-1"
-                        />
-                      </label>
-                    ))}
+
+                  <div>
+                    <p className="text-sm font-medium text-surface-700 dark:text-surface-300">Options</p>
+                    <p className="text-xs text-surface-400 mb-2">
+                      Select the circle next to the correct answer. Each option can be text, a diagram, or both.
+                    </p>
+                    <div className="space-y-2">
+                      {activeQuestion.options.map((o, oi) => (
+                        <label
+                          key={oi}
+                          className={`flex items-center gap-2 rounded-lg border p-2 ${
+                            o.is_correct
+                              ? 'border-green-500 bg-green-50 dark:bg-green-950/20'
+                              : 'border-transparent'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="correct-option"
+                            aria-label={`Mark option ${oi + 1} as correct`}
+                            checked={o.is_correct}
+                            onChange={() => setCorrect(activeIndex, oi)}
+                            className="h-4 w-4 border-surface-300 dark:border-surface-700"
+                          />
+                          <Input
+                            value={o.option_text}
+                            onChange={(e) => updateOption(activeIndex, oi, e.target.value)}
+                            onPaste={(e) => handleImagePaste(e, activeIndex, oi)}
+                            placeholder={`Option ${oi + 1}`}
+                            className="flex-1"
+                          />
+                          <ImageSlot
+                            compact
+                            imageId={o.image_id}
+                            label={`image for option ${oi + 1}`}
+                            busy={imageBusy === `option-${oi}`}
+                            error={null}
+                            onPick={(file) => attachImage(activeIndex, oi, file)}
+                            onRemove={() => setOptionImage(activeIndex, oi, null)}
+                          />
+                          {o.is_correct && (
+                            <span className="text-xs font-semibold text-green-600 dark:text-green-400">Correct</span>
+                          )}
+                        </label>
+                      ))}
+                    </div>
+                    {imageError && imageError.key.startsWith('option-') && (
+                      <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">
+                        Option {Number(imageError.key.slice(7)) + 1}: {imageError.message}
+                      </p>
+                    )}
                   </div>
+
+                  {getQuestionProblem(activeQuestion) && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      This question {getQuestionProblem(activeQuestion)} before the quiz can be saved.
+                    </p>
+                  )}
                 </div>
-              </div>
-            ))}
+              )}
+            </div>
           </div>
 
+          {error && (
+            <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>
+          )}
+
           <div className="flex flex-wrap items-center gap-3">
-            {!structureLocked && (
-              <Button type="button" variant="outline" leftIcon={<Plus className="w-4 h-4" />} onClick={addBlankQuestion}>
-                Add question manually
-              </Button>
-            )}
             <Button
               type="button"
               onClick={handleSubmit}
               isLoading={saving}
-              disabled={!title.trim() || !slug.trim() || questions.length === 0}
+              disabled={!title.trim() || !slug.trim() || questions.length === 0 || imageBusy !== null}
             >
               {editingId ? 'Save Changes' : 'Save Quiz'}
             </Button>

@@ -16,6 +16,7 @@ import organisationRoutes from './routes/organisation.routes';
 import eventRoutes from './routes/event.routes';
 import resourceRoutes from './routes/resource.routes';
 import quizRoutes from './routes/quiz.routes';
+import quizImageRoutes from './routes/quizImage.routes';
 
 import { errorHandler } from './middleware/error.middleware';
 
@@ -48,6 +49,12 @@ const apiLimiter = rateLimit({
   max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
+  // Reading a quiz diagram doesn't count against the allowance. People on
+  // one college network share a single IP, and a diagram-heavy quiz can
+  // fire dozens of image requests per student — enough to lock a whole
+  // classroom out of submitting answers. These reads are cheap, read-only
+  // and browser-cached; uploads (POST) still count.
+  skip: (req) => req.method === 'GET' && req.path.startsWith('/quiz-images/'),
   message: { success: false, message: 'Too many requests. Please try again in 15 minutes.', code: 'TOO_MANY_REQUESTS' },
 });
 const loginLimiter = rateLimit({
@@ -84,6 +91,7 @@ app.use('/api/organisations', organisationRoutes);
 app.use('/api/events', eventRoutes);
 app.use('/api/resources', resourceRoutes);
 app.use('/api/quizzes', quizRoutes);
+app.use('/api/quiz-images', quizImageRoutes);
 app.use('/api/admin', adminAuthRoutes);
 app.use('/api/auth', userAuthRoutes);
 
