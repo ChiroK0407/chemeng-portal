@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { House, ListChecks, Calculator } from 'lucide-react';
-import { quizService } from '../../services/quiz.service';
+import { quizService, quizImageUrl } from '../../services/quiz.service';
 import GateCalculator from '../../components/quiz/GateCalculator';
+import QuizImage from '../../components/quiz/QuizImage';
+import { preloadImages } from '../../utils/preloadImages';
+import { imageIdsOf, IMAGE_LOAD_MAX_WAIT_MS } from '../../utils/quizTiming';
 import type { AttemptQuestion, AttemptReviewQuestion, LeaderboardEntry } from '../../types/quiz.types';
 
 function formatTime(seconds: number): string {
@@ -29,6 +32,10 @@ export default function QuizAttemptPage() {
   const [question, setQuestion] = useState<AttemptQuestion | null>(null);
   const [deadline, setDeadline] = useState<number>(0);
   const [secondsLeft, setSecondsLeft] = useState(0);
+  // False while a diagram question's images are still loading. The
+  // question is hidden and the clock is NOT running until this flips, so
+  // slow loading costs the student nothing (up to IMAGE_LOAD_MAX_WAIT_MS).
+  const [imagesReady, setImagesReady] = useState(true);
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<QuestionStatus[]>([]);
   const [result, setResult] = useState<{
@@ -60,8 +67,7 @@ export default function QuizAttemptPage() {
       .startAttempt(quizId)
       .then((res) => {
         setAttemptId(res.attempt_id);
-        setQuestion(res.question);
-        setDeadline(new Date(res.question_deadline).getTime());
+        beginQuestion(res.question, res.question_deadline);
         setStatuses(Array(res.question.total).fill('upcoming'));
       })
       .catch((err) => {
@@ -71,6 +77,44 @@ export default function QuizAttemptPage() {
         setError(err?.response?.data?.message ?? 'Failed to start quiz');
       });
   }, [quizId]);
+
+  // A question just arrived from the server. Plain questions run on the
+  // server's deadline, exactly as before. A question with diagrams must
+  // NOT start its clock yet: the server stamped that deadline when it SENT
+  // the question, so a slow download would eat the student's time (or
+  // auto-skip a question they never saw). Instead hold the clock at 0 and
+  // let the effect below start it once the diagrams are in.
+  function beginQuestion(q: AttemptQuestion, serverDeadlineIso: string) {
+    setQuestion(q);
+    if (imageIdsOf(q).length === 0) {
+      setImagesReady(true);
+      setDeadline(new Date(serverDeadlineIso).getTime());
+    } else {
+      setImagesReady(false);
+      setDeadline(0);
+      setSecondsLeft(q.time_limit_seconds);
+    }
+  }
+
+  useEffect(() => {
+    if (!question) return;
+    const ids = imageIdsOf(question);
+    if (ids.length === 0) return;
+    let live = true;
+    const { done, cancel } = preloadImages(ids.map(quizImageUrl), IMAGE_LOAD_MAX_WAIT_MS);
+    done.then(() => {
+      if (!live) return;
+      setImagesReady(true);
+      // The clock starts NOW, on the client's own clock, for the question's
+      // full time. The server allows for this: it accepts an answer to a
+      // diagram question up to IMAGE_LOAD_GRACE_SECONDS after sending it.
+      setDeadline(Date.now() + question.time_limit_seconds * 1000);
+    });
+    return () => {
+      live = false;
+      cancel();
+    };
+  }, [question]);
 
   useEffect(() => {
     if (!deadline) return;
@@ -112,8 +156,7 @@ export default function QuizAttemptPage() {
         quizService.leaderboard(quizId).then(setLeaderboard).catch(() => setLeaderboard([]));
       }
     } else {
-      setQuestion(res.next_question);
-      setDeadline(new Date(res.next_question_deadline).getTime());
+      beginQuestion(res.next_question, res.next_question_deadline);
     }
   }
 
@@ -244,15 +287,30 @@ export default function QuizAttemptPage() {
                             : 'invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100'
                         }`}
                       >
-                        <p className="font-medium text-surface-900 dark:text-white">{item.question_text}</p>
-                        <p className="mt-2">
-                          <span className="font-medium">Your answer: </span>
-                          {item.selected_option_text ?? ''}
-                        </p>
-                        <p className="mt-1">
-                          <span className="font-medium">Correct answer: </span>
-                          {item.correct_option_text}
-                        </p>
+                        {item.question_text && (
+                          <p className="font-medium text-surface-900 dark:text-white">{item.question_text}</p>
+                        )}
+                        {item.question_image_id && (
+                          <div className="mt-2"><QuizImage imageId={item.question_image_id} alt="Question diagram" size="thumb" /></div>
+                        )}
+                        <div className="mt-2">
+                          <p>
+                            <span className="font-medium">Your answer: </span>
+                            {item.selected_option_text ?? ''}
+                          </p>
+                          {item.selected_option_image_id && (
+                            <div className="mt-1"><QuizImage imageId={item.selected_option_image_id} alt="Your answer" size="thumb" /></div>
+                          )}
+                        </div>
+                        <div className="mt-1">
+                          <p>
+                            <span className="font-medium">Correct answer: </span>
+                            {item.correct_option_text}
+                          </p>
+                          {item.correct_option_image_id && (
+                            <div className="mt-1"><QuizImage imageId={item.correct_option_image_id} alt="Correct answer" size="thumb" /></div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -325,13 +383,36 @@ export default function QuizAttemptPage() {
               <span>
                 Question {question.index + 1} of {question.total}
               </span>
-              <span className="font-mono">{secondsLeft}s</span>
+              <span className="font-mono">{imagesReady ? `${secondsLeft}s` : 'Loading…'}</span>
             </div>
-            <h3 className="text-lg font-medium mb-4 text-surface-900 dark:text-white">{question.question_text}</h3>
 
-            <div className="grid gap-2 mb-5">
-              {question.options.map((opt) => {
+            {!imagesReady ? (
+              // Deliberately hides the question rather than just pausing the
+              // clock: otherwise a slow connection would hand out free
+              // reading time before the countdown starts.
+              <div role="status" className="py-14 text-center text-sm text-surface-500">
+                <p>Loading diagram…</p>
+                <p className="mt-1 text-xs text-surface-400">Your timer starts as soon as it appears.</p>
+              </div>
+            ) : (
+            <>
+            {question.question_text && (
+              <h3 className="text-lg font-medium mb-4 text-surface-900 dark:text-white">{question.question_text}</h3>
+            )}
+            {question.image_id && (
+              <div className="mb-4">
+                <QuizImage imageId={question.image_id} alt="Diagram for this question" size="full" />
+              </div>
+            )}
+
+            {/* If any option is a diagram, show all four as picture cards in a
+                2×2 grid (lettered, since a picture has no text to refer to);
+                otherwise keep the plain list exactly as it was. */}
+            <div className={question.options.some((o) => o.image_id) ? 'grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5' : 'grid gap-2 mb-5'}>
+              {question.options.map((opt, oi) => {
                 const isSelected = selectedOption === opt.id;
+                const hasPictureCards = question.options.some((o) => o.image_id);
+                const letter = String.fromCharCode(65 + oi);
                 return (
                   <button
                     key={opt.id}
@@ -342,7 +423,23 @@ export default function QuizAttemptPage() {
                         : 'border-surface-200 dark:border-surface-800 text-surface-900 dark:text-white hover:bg-surface-100 dark:hover:bg-surface-800'
                     }`}
                   >
-                    {opt.option_text}
+                    {hasPictureCards ? (
+                      <span className="flex flex-col items-start gap-2">
+                        <span className="flex items-center gap-2">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full border border-surface-300 dark:border-surface-600 text-xs font-semibold">
+                            {letter}
+                          </span>
+                          {opt.option_text && <span>{opt.option_text}</span>}
+                        </span>
+                        {opt.image_id && (
+                          // retryable=false: this sits inside a <button>, and a
+                          // button nested in a button is invalid HTML.
+                          <QuizImage imageId={opt.image_id} alt={`Option ${letter}`} size="card" retryable={false} />
+                        )}
+                      </span>
+                    ) : (
+                      opt.option_text
+                    )}
                   </button>
                 );
               })}
@@ -363,6 +460,8 @@ export default function QuizAttemptPage() {
                 Skip
               </button>
             </div>
+            </>
+            )}
           </div>
 
           {/* ── Right: question palette ───────────────────────────── */}
